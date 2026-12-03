@@ -35,7 +35,7 @@ Choose a **book type** at the top of the Digitize Book panel.
 
 ### Normal book (OCR)
 
-1. Keep **Normal book** selected (the default). Upload a **PDF**, **EPUB**, and/or **page photos** (up to 40 pages). EPUB text is extracted from the file; DRM-encrypted EPUBs cannot be opened. Reflowable EPUBs become one page per chapter file.
+1. Keep **Normal book** selected (the default). Upload a **PDF**, **EPUB**, and/or **page photos** (up to 120 pages). EPUB text is extracted from the file; DRM-encrypted EPUBs cannot be opened. Reflowable EPUBs become one page per chapter file.
 2. Choose an OCR model (default **PP-OCRv6 Small**; English and Arabic PP-OCRv5 options available).
 3. For PDF and photos, click **Run OCR on all pages**. Models download once into the browser (first run can take a minute). EPUB already has text; OCR is optional.
 4. Select each page and **edit the page text** to fix mistakes.

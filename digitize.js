@@ -6,7 +6,8 @@ const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min
 const PDFJS_WORKER_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
 const PADDLE_OCR_URL = "https://cdn.jsdelivr.net/npm/ppu-paddle-ocr@6.3.0/web/+esm";
 
-const MAX_PAGES = 40;
+/** Shared page cap for Normal book uploads and CVI Book Nook PDF import. */
+const MAX_PAGES = 120;
 const MAX_CROPS_PER_PAGE = 4;
 const OCR_RENDER_SCALE = 2;
 const OCR_MIN_SIDE = 1400;
@@ -461,11 +462,11 @@ function cropCanvasToContent(sourceCanvas) {
   return out;
 }
 
-async function renderPdfToPages(file) {
+async function renderPdfToPages(file, limit) {
   const pdfjs = await getPdfjs();
   const data = await file.arrayBuffer();
   const pdf = await pdfjs.getDocument({ data }).promise;
-  const pageCount = Math.min(pdf.numPages, MAX_PAGES);
+  const pageCount = Math.min(pdf.numPages, Math.max(0, limit));
   const out = [];
 
   for (let i = 1; i <= pageCount; i += 1) {
@@ -485,11 +486,7 @@ async function renderPdfToPages(file) {
     });
   }
 
-  if (pdf.numPages > MAX_PAGES) {
-    setDigitizeStatus(t("javascriptStrings.digitize.truncatedPages", { max: MAX_PAGES, total: pdf.numPages }), false);
-  }
-
-  return out;
+  return { pages: out, total: pdf.numPages };
 }
 
 function epubErrorMessage(err) {
@@ -501,55 +498,54 @@ function epubErrorMessage(err) {
   return err?.message || t("javascriptStrings.errors.unknownFallback");
 }
 
-async function renderEpubFileToPages(file) {
+async function renderEpubFileToPages(file, limit) {
   setDigitizeStatus(t("javascriptStrings.digitize.loadingEpub"));
   const { pages: raw, total } = await renderEpubToPages(file, {
-    maxPages: MAX_PAGES,
+    maxPages: Math.max(0, limit),
     renderScale: OCR_RENDER_SCALE,
     ensureCompatibleImage: deps?.ensureCompatibleImage
   });
-  if (total > MAX_PAGES) {
-    setDigitizeStatus(t("javascriptStrings.digitize.truncatedPages", { max: MAX_PAGES, total }), false);
-  }
-  return raw.map((p) => ({
-    id: newId("page"),
-    name: p.name,
-    blob: p.blob,
-    objectUrl: URL.createObjectURL(p.blob),
-    ocrText: p.ocrText || "",
-    ocrConfidence: null,
-    ocrStatus: p.textSource === "epub" && p.ocrText ? "done" : "idle",
-    textSource: p.textSource || null,
-    crops: []
-  }));
+  return {
+    pages: raw.map((p) => ({
+      id: newId("page"),
+      name: p.name,
+      blob: p.blob,
+      objectUrl: URL.createObjectURL(p.blob),
+      ocrText: p.ocrText || "",
+      ocrConfidence: null,
+      ocrStatus: p.textSource === "epub" && p.ocrText ? "done" : "idle",
+      textSource: p.textSource || null,
+      crops: []
+    })),
+    total
+  };
 }
 
-async function filesToPages(fileList) {
+async function filesToPages(fileList, room) {
   const files = Array.from(fileList || []);
   const out = [];
+  let sourceTotal = 0;
+  const limit = Math.max(0, room);
 
   for (const file of files) {
-    if (out.length >= MAX_PAGES) break;
     const lower = (file.name || "").toLowerCase();
     if (file.type === "application/pdf" || lower.endsWith(".pdf")) {
-      const pdfPages = await renderPdfToPages(file);
-      for (const p of pdfPages) {
-        if (out.length >= MAX_PAGES) break;
-        out.push(p);
-      }
+      const rendered = await renderPdfToPages(file, limit - out.length);
+      sourceTotal += rendered.total;
+      out.push(...rendered.pages);
       continue;
     }
 
     if (isEpubFile(file)) {
-      const epubPages = await renderEpubFileToPages(file);
-      for (const p of epubPages) {
-        if (out.length >= MAX_PAGES) break;
-        out.push(p);
-      }
+      const rendered = await renderEpubFileToPages(file, limit - out.length);
+      sourceTotal += rendered.total;
+      out.push(...rendered.pages);
       continue;
     }
 
     if (!deps?.ensureCompatibleImage) continue;
+    sourceTotal += 1;
+    if (out.length >= limit) continue;
     try {
       const ready = await deps.ensureCompatibleImage(file);
       const blob = ready;
@@ -573,7 +569,21 @@ async function filesToPages(fileList) {
     }
   }
 
-  return out;
+  return { pages: out, sourceTotal };
+}
+
+/**
+ * Choose how many new pages to keep. `sourceTotal` is the full source count
+ * (PDF page count, EPUB spine length, or selected images), including pages
+ * that were not rendered because the cap was already reached.
+ */
+function planDigitizeImport(existingCount, incomingCount, sourceTotal, maxPages) {
+  const room = Math.max(0, maxPages - existingCount);
+  const keptCount = Math.min(Math.max(0, incomingCount), room);
+  const total = existingCount + sourceTotal;
+  const truncated = sourceTotal > 0 && total > maxPages;
+  const empty = keptCount === 0 && !truncated;
+  return { keptCount, total, truncated, empty };
 }
 
 function deriveOddText(storyText) {
@@ -881,17 +891,17 @@ async function handleUpload(fileList) {
   if (!fileList || !fileList.length) return;
   setDigitizeStatus(t("javascriptStrings.digitize.loadingPages"));
   try {
-    const newPages = await filesToPages(fileList);
-    if (!newPages.length) {
+    const room = Math.max(0, MAX_PAGES - pages.length);
+    const { pages: newPages, sourceTotal } = await filesToPages(fileList, room);
+    const plan = planDigitizeImport(pages.length, newPages.length, sourceTotal, MAX_PAGES);
+    if (plan.empty) {
       setDigitizeStatus(t("javascriptStrings.digitize.noValidPages"), true);
       return;
     }
-    if (pages.length + newPages.length > MAX_PAGES) {
-      const room = Math.max(0, MAX_PAGES - pages.length);
-      pages.push(...newPages.slice(0, room));
-      setDigitizeStatus(t("javascriptStrings.digitize.truncatedPages", { max: MAX_PAGES, total: pages.length + newPages.length }), false);
+    pages.push(...newPages.slice(0, plan.keptCount));
+    if (plan.truncated) {
+      setDigitizeStatus(t("javascriptStrings.digitize.truncatedPages", { max: MAX_PAGES, total: plan.total }), false);
     } else {
-      pages.push(...newPages);
       setDigitizeStatus(t("javascriptStrings.digitize.pagesLoaded", { n: pages.length }));
     }
     if (!selectedPageId && pages.length) selectedPageId = pages[0].id;

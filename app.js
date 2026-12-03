@@ -337,7 +337,7 @@ function normalizeHex(hex, fallback = "#000000") {
 
 function getBookColors() {
   return {
-    oddTextColor: normalizeHex(oddTextColorInput?.value, "#000000"),
+    oddTextColor: normalizeHex(oddTextColorInput?.value, "#FFFF00"),
     oddBorderColor: normalizeHex(oddBorderColorInput?.value, "#FF0000"),
     oddBgColor: normalizeHex(oddBgColorInput?.value, "#000000"),
     storyTextColor: normalizeHex(storyTextColorInput?.value, "#111111")
@@ -1851,7 +1851,7 @@ async function collectBookState() {
     oddTextPosition: oddTextPositionInput?.value ?? "top",
     visualComplexity: visualComplexityInput?.value ?? "normal",
     includeTeachingActivities: includeTeachingActivitiesInput?.checked ?? false,
-    oddTextColor: oddTextColorInput?.value ?? "#000000",
+    oddTextColor: oddTextColorInput?.value ?? "#FFFF00",
     oddBorderColor: oddBorderColorInput?.value ?? "#FF0000",
     oddBgColor: oddBgColorInput?.value ?? "#000000",
     storyTextColor: storyTextColorInput?.value ?? "#111111",
@@ -1899,7 +1899,7 @@ async function applyBookState(state) {
     if (visualComplexityInput) visualComplexityInput.value = state.visualComplexity ?? "normal";
     if (includeTeachingActivitiesInput) includeTeachingActivitiesInput.checked = !!state.includeTeachingActivities;
 
-    applyPresetAndColor("oddTextColorPreset", "oddTextColor", state.oddTextColor ?? "#000000");
+    applyPresetAndColor("oddTextColorPreset", "oddTextColor", state.oddTextColor ?? "#FFFF00");
     applyPresetAndColor("oddBorderColorPreset", "oddBorderColor", state.oddBorderColor ?? "#FF0000");
     applyPresetAndColor("oddBgColorPreset", "oddBgColor", state.oddBgColor ?? "#000000");
     applyPresetAndColor("storyTextColorPreset", "storyTextColor", state.storyTextColor ?? "#111111");
