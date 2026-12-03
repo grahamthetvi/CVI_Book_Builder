@@ -20,6 +20,15 @@ const IMGLY_URL = "https://cdn.jsdelivr.net/npm/@imgly/background-removal/+esm";
 
 const FOREGROUND_ALPHA = 24;
 const HAZE_ALPHA = 12;
+/** A matte below this share of opaque pixels erased the subject instead of the background. */
+const MIN_KEPT_RATIO = 0.08;
+
+export class EmptyCutoutError extends Error {
+  constructor() {
+    super("empty-cutout");
+    this.name = "EmptyCutoutError";
+  }
+}
 
 let transformersPromise = null;
 let sessionPromise = null;
@@ -105,10 +114,31 @@ export function removeBackgroundFromBlob(blob, options = {}) {
   return enqueueRemoval(() => removeBackgroundNow(blob, options));
 }
 
+async function keptForegroundRatio(blob) {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0);
+  if (typeof bitmap.close === "function") bitmap.close();
+  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  let opaque = 0;
+  let samples = 0;
+  for (let i = 3; i < data.length; i += 32) {
+    samples += 1;
+    if (data[i] > FOREGROUND_ALPHA) opaque += 1;
+  }
+  return samples ? opaque / samples : 0;
+}
+
 async function removeBackgroundNow(blob, options) {
+  let birefnetCutout = null;
   if (!birefnetDisabled) {
     try {
-      return await removeWithBiRefNet(blob, options);
+      birefnetCutout = await removeWithBiRefNet(blob, options);
+      if (await keptForegroundRatio(birefnetCutout) >= MIN_KEPT_RATIO) return birefnetCutout;
+      console.warn("BiRefNet kept almost none of the picture. Trying the other remover.");
     } catch (err) {
       console.warn("BiRefNet background removal failed; using the previous remover.", err);
       birefnetDisabled = true;
@@ -116,7 +146,14 @@ async function removeBackgroundNow(blob, options) {
     }
   }
   options.onStage?.("removing");
-  return removeWithImgly(blob);
+  try {
+    const fallback = await removeWithImgly(blob);
+    if (await keptForegroundRatio(fallback) >= MIN_KEPT_RATIO) return fallback;
+  } catch (err) {
+    console.warn("Fallback background removal failed.", err);
+  }
+  if (birefnetCutout && await keptForegroundRatio(birefnetCutout) >= MIN_KEPT_RATIO) return birefnetCutout;
+  throw new EmptyCutoutError();
 }
 
 async function removeWithBiRefNet(blob, options) {

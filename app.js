@@ -855,6 +855,14 @@ function safePptColor(hex) {
   return hex.replace("#", "").toUpperCase();
 }
 
+/** Body copy has no outline, so pick a candidate that can be read on the background. */
+function readablePptColor(background, candidates) {
+  for (const candidate of candidates) {
+    if (contrastRatio(candidate, background) >= AI_TEXT_CONTRAST_MIN) return safePptColor(candidate);
+  }
+  return "FFFFFF";
+}
+
 function isHeicLikeFile(file) {
   if (!file || !file.name) return false;
   const lower = file.name.toLowerCase();
@@ -2294,7 +2302,14 @@ function renderPreview() {
   const titlePage = document.createElement("div");
   titlePage.className = "preview-page odd";
   titlePage.style.background = oddBgColor;
-  titlePage.innerHTML = `<div class="preview-story" style="transform:none;color:${oddTextColor};text-shadow:${outline};font-size:52px;">${title}</div>`;
+  const titleStory = document.createElement("div");
+  titleStory.className = "preview-story";
+  titleStory.style.transform = "none";
+  titleStory.style.color = oddTextColor;
+  titleStory.style.textShadow = outline;
+  titleStory.style.fontSize = "52px";
+  titleStory.textContent = title;
+  titlePage.appendChild(titleStory);
   previewContainer.appendChild(titlePage);
 
   spreads.forEach((spread, spreadIndex) => {
@@ -2456,7 +2471,7 @@ function addFinalActivitySlide(pptx, options) {
       w: 9.8,
       h: Math.max(0.8, activityHeight - 0.5),
       fontSize: BODY_FONT_SIZE,
-      color: oddTextColor,
+      color: readablePptColor(oddBgColor, [oddTextColor, oddBorderColor, "FFFF00", "FFFFFF"]),
       valign: "top",
       fit: "shrink"
     });

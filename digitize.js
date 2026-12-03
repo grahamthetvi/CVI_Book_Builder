@@ -30,6 +30,7 @@ let pdfjsPromise = null;
 let cropDrag = null;
 let cropDragging = false;
 let cropResizeObserver = null;
+let ocrRunActive = false;
 
 /** @type {null | {
  *   isolateBlob: (blob: Blob, onStage?: (stage: "loading-model" | "removing") => void) => Promise<Blob>,
@@ -869,7 +870,7 @@ function renderAll() {
   const applyAiBtn = el("digitizeApplyAiReviewBtn");
   const isolateAllBtn = el("digitizeIsolateAllPagesBtn");
   if (buildBtn) buildBtn.disabled = !hasPages;
-  if (runOcrBtn) runOcrBtn.disabled = !hasPages;
+  if (runOcrBtn) runOcrBtn.disabled = !hasPages || ocrRunActive;
   if (isolateAllBtn) isolateAllBtn.disabled = !hasPages;
   if (clearBtn) clearBtn.disabled = !hasPages;
   if (copyPageBtn) copyPageBtn.disabled = !getSelectedPage();
@@ -906,7 +907,8 @@ async function handleUpload(fileList) {
 }
 
 async function runOcrOnAllPages() {
-  if (!pages.length) return;
+  if (!pages.length || ocrRunActive) return;
+  ocrRunActive = true;
   const runBtn = el("digitizeRunOcrBtn");
   if (runBtn) runBtn.disabled = true;
 
@@ -948,6 +950,7 @@ async function runOcrOnAllPages() {
       true
     );
   } finally {
+    ocrRunActive = false;
     if (runBtn) runBtn.disabled = !pages.length;
   }
 }
@@ -968,15 +971,23 @@ async function isolateCurrentCrop() {
   if (isolateBtn) isolateBtn.disabled = true;
   setDigitizeStatus(t("javascriptStrings.digitize.isolatingCrop"));
 
+  let cropBlob = null;
   try {
-    const cropBlob = await cropSelectionToBlob();
+    cropBlob = await cropSelectionToBlob();
     if (!cropBlob) throw new Error(t("javascriptStrings.digitize.drawCropFirst"));
     if (!deps?.isolateBlob) throw new Error("Background remover is not ready.");
-    const isolated = await isolatePageBlob(cropBlob);
+    let isolated = cropBlob;
+    let keptOriginal = false;
+    try {
+      isolated = await isolatePageBlob(cropBlob);
+    } catch (err) {
+      if (err?.name !== "EmptyCutoutError") throw err;
+      keptOriginal = true;
+    }
     const file = new File(
       [isolated],
       `${page.name.replace(/\.[^/.]+$/, "")}-crop${page.crops.length + 1}.png`,
-      { type: "image/png" }
+      { type: keptOriginal ? cropBlob.type || "image/png" : "image/png" }
     );
     page.crops.push({
       id: newId("crop"),
@@ -988,7 +999,12 @@ async function isolateCurrentCrop() {
     page.pendingCrop = null;
     drawCropOverlay();
     renderCropsList();
-    setDigitizeStatus(t("javascriptStrings.digitize.cropIsolated"));
+    setDigitizeStatus(
+      keptOriginal
+        ? t("javascriptStrings.digitize.cutoutEmptyKept")
+        : t("javascriptStrings.digitize.cropIsolated"),
+      keptOriginal
+    );
   } catch (err) {
     console.error(err);
     setDigitizeStatus(
@@ -1016,6 +1032,7 @@ async function isolateAllPageImages() {
 
   let okCount = 0;
   let failCount = 0;
+  let keptCount = 0;
   let finished = 0;
   setDigitizeStatus(t("javascriptStrings.digitize.isolatingAllPages", { current: 0, total: pages.length }));
 
@@ -1026,7 +1043,14 @@ async function isolateAllPageImages() {
           ? await cropNormalizedRegionToBlob(page, page.pendingCrop)
           : page.blob;
         if (!source) throw new Error(t("javascriptStrings.digitize.drawCropFirst"));
-        const isolated = await isolatePageBlob(source);
+        let isolated = source;
+        let keptOriginal = false;
+        try {
+          isolated = await isolatePageBlob(source);
+        } catch (err) {
+          if (err?.name !== "EmptyCutoutError") throw err;
+          keptOriginal = true;
+        }
         const file = new File(
           [isolated],
           `${page.name.replace(/\.[^/.]+$/, "")}-isolated.png`,
@@ -1043,7 +1067,8 @@ async function isolateAllPageImages() {
         }];
         page.pendingCrop = null;
         if (page.id === selectedPageId) cropDrag = null;
-        okCount += 1;
+        if (keptOriginal) keptCount += 1;
+        else okCount += 1;
       } catch (err) {
         console.error(err);
         failCount += 1;
@@ -1060,6 +1085,11 @@ async function isolateAllPageImages() {
     if (failCount) {
       setDigitizeStatus(
         t("javascriptStrings.digitize.allPagesIsolatedWithErrors", { ok: okCount, n: failCount }),
+        true
+      );
+    } else if (keptCount) {
+      setDigitizeStatus(
+        t("javascriptStrings.digitize.allPagesIsolatedSomeUnchanged", { ok: okCount, n: keptCount }),
         true
       );
     } else {
