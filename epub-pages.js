@@ -549,7 +549,8 @@ async function rasterizeSvgBlob(blob, scale) {
  * @returns {Promise<{ pages: { blob: Blob, name: string, ocrText: string, textSource: 'epub'|null }[], total: number }>}
  */
 export async function renderEpubToPages(file, options = {}) {
-  const maxPages = options.maxPages || 40;
+  // Digitize always passes maxPages. Omitting it renders the whole spine.
+  const maxPages = options.maxPages ?? Number.POSITIVE_INFINITY;
   const renderScale = options.renderScale || 2;
   const ensureCompatibleImage = options.ensureCompatibleImage;
   const JSZip = options.JSZip || (await getJSZip());
@@ -654,6 +655,6 @@ export async function renderEpubToPages(file, options = {}) {
     for (const url of createdUrls) URL.revokeObjectURL(url);
   }
 
-  if (!pages.length) throw new EpubError("noPages", "No readable pages were found in this EPUB.");
+  if (!pages.length && maxPages > 0) throw new EpubError("noPages", "No readable pages were found in this EPUB.");
   return { pages, total: spine.length };
 }
