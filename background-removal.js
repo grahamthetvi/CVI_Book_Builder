@@ -11,6 +11,8 @@
  * download that library on open.
  */
 
+import { FOREGROUND_ALPHA, judgeCutoutAgainstSource } from "./cutout-judge.js";
+
 // The plain web bundle imports "onnxruntime-web" as a bare specifier, which a
 // browser cannot resolve. jsDelivr's ESM build rewrites that import.
 const TRANSFORMERS_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/+esm";
@@ -18,8 +20,14 @@ const ORT_WASM_PATH = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0-dev.2
 const MODEL_ID = "studioludens/birefnet-lite-512";
 const IMGLY_URL = "https://cdn.jsdelivr.net/npm/@imgly/background-removal/+esm";
 
-const FOREGROUND_ALPHA = 24;
 const HAZE_ALPHA = 12;
+
+export class EmptyCutoutError extends Error {
+  constructor() {
+    super("empty-cutout");
+    this.name = "EmptyCutoutError";
+  }
+}
 
 let transformersPromise = null;
 let sessionPromise = null;
@@ -105,18 +113,80 @@ export function removeBackgroundFromBlob(blob, options = {}) {
   return enqueueRemoval(() => removeBackgroundNow(blob, options));
 }
 
+async function rasterize(blob, width, height) {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = width || bitmap.width;
+  canvas.height = height || bitmap.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  if (typeof bitmap.close === "function") bitmap.close();
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return { data: image.data, width: canvas.width, height: canvas.height };
+}
+
+/**
+ * A fragment is not a finished cutout. Failure here does not disable a remover;
+ * the other one still gets a turn on the next image.
+ * @param {Blob} sourceBlob
+ * @param {Blob} cutoutBlob
+ * @returns {Promise<{ accept: boolean, reason: "ok"|"empty"|"fragment", inkKept: number }>}
+ */
+async function judgeCutoutBlob(sourceBlob, cutoutBlob) {
+  const source = await rasterize(sourceBlob);
+  const cutout = await rasterize(cutoutBlob, source.width, source.height);
+  return judgeCutoutAgainstSource(source.data, cutout.data, source.width, source.height);
+}
+
+/**
+ * @param {{ accept: boolean, reason: "ok"|"empty"|"fragment", inkKept: number }} decision
+ */
+function cutoutDecisionAccepted(decision) {
+  switch (decision.reason) {
+    case "ok":
+      return true;
+    case "empty":
+    case "fragment":
+      return false;
+    default: {
+      /** @type {never} */
+      const unexpected = decision.reason;
+      throw new Error(`Unhandled cutout decision: ${unexpected}`);
+    }
+  }
+}
+
 async function removeBackgroundNow(blob, options) {
+  let birefnetCutout = null;
   if (!birefnetDisabled) {
     try {
-      return await removeWithBiRefNet(blob, options);
+      birefnetCutout = await removeWithBiRefNet(blob, options);
     } catch (err) {
       console.warn("BiRefNet background removal failed; using the previous remover.", err);
       birefnetDisabled = true;
       sessionPromise = null;
     }
   }
+  if (birefnetCutout) {
+    try {
+      const decision = await judgeCutoutBlob(blob, birefnetCutout);
+      if (cutoutDecisionAccepted(decision)) return birefnetCutout;
+      console.warn(`BiRefNet ${decision.reason === "empty" ? "erased the picture" : "kept only a fragment"}. Trying the other remover.`);
+    } catch (err) {
+      console.warn("Could not check the BiRefNet cutout. Trying the other remover.", err);
+    }
+  }
   options.onStage?.("removing");
-  return removeWithImgly(blob);
+  let fallbackCutout = null;
+  try {
+    fallbackCutout = await removeWithImgly(blob);
+    const decision = await judgeCutoutBlob(blob, fallbackCutout);
+    if (cutoutDecisionAccepted(decision)) return fallbackCutout;
+    console.warn(`Fallback remover ${decision.reason === "empty" ? "erased the picture" : "kept only a fragment"}.`);
+  } catch (err) {
+    console.warn("Fallback background removal failed.", err);
+  }
+  throw new EmptyCutoutError();
 }
 
 async function removeWithBiRefNet(blob, options) {

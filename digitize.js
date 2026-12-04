@@ -1,6 +1,7 @@
 import { t, applyDomTranslations } from "./i18n.js";
 import { EpubError, isEpubFile, renderEpubToPages } from "./epub-pages.js";
 import { joinPdfTextItems, pairNookSpreads } from "./nook-pdf.js";
+import { findCaptionBands, inkColumnSpan, projectColumnInk, projectDarkInk } from "./page-bands.js";
 
 const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
 const PDFJS_WORKER_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
@@ -18,7 +19,7 @@ const OCR_SATURATION_DARKEN = 0.84;
 const OCR_INVERT_LUMA_THRESHOLD = 118;
 
 /** @typedef {{ x0: number, y0: number, x1: number, y1: number }} NormalizedCrop */
-/** @typedef {{ id: string, name: string, blob: Blob, objectUrl: string, ocrText: string, ocrConfidence: number|null, ocrStatus: 'idle'|'pending'|'done'|'error', ocrError?: string, textSource?: 'epub'|'ocr'|null, pendingCrop?: NormalizedCrop|null, crops: { id: string, name: string, file: File, objectUrl: string }[] }} DigitizePage */
+/** @typedef {{ id: string, name: string, blob: Blob, objectUrl: string, ocrText: string, ocrConfidence: number|null, ocrStatus: 'idle'|'pending'|'done'|'error', ocrError?: string, textSource?: 'epub'|'ocr'|'pdf'|null, ocrRegion?: 'caption'|'full'|null, pdfText?: string, pendingCrop?: NormalizedCrop|null, crops: { id: string, name: string, file: File, objectUrl: string }[] }} DigitizePage */
 
 /** @type {DigitizePage[]} */
 let pages = [];
@@ -31,6 +32,10 @@ let pdfjsPromise = null;
 let cropDrag = null;
 let cropDragging = false;
 let cropResizeObserver = null;
+let ocrRunActive = false;
+
+/** Names still shown after the file input is cleared. */
+const loadedFileNames = { pdf: [], images: [], nook: [] };
 
 /** @type {null | {
  *   isolateBlob: (blob: Blob, onStage?: (stage: "loading-model" | "removing") => void) => Promise<Blob>,
@@ -70,6 +75,8 @@ function clearPages() {
   selectedPageId = null;
   cropDrag = null;
   cropDragging = false;
+  loadedFileNames.pdf = [];
+  loadedFileNames.images = [];
 }
 
 function getSelectedPage() {
@@ -258,6 +265,101 @@ async function enhanceBlobForOcr(blob) {
 async function recognizeBlob(service, blob) {
   const buffer = await blobToArrayBuffer(blob);
   return service.recognize(buffer, { flatten: false });
+}
+
+function countReadableLetters(text) {
+  try {
+    return ((text || "").match(/\p{L}|\p{N}/gu) || []).length;
+  } catch {
+    return ((text || "").match(/[A-Za-z0-9\u0600-\u06FF]/g) || []).length;
+  }
+}
+
+async function rasterizeBlob(blob) {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0);
+  if (typeof bitmap.close === "function") bitmap.close();
+  return { canvas, image: ctx.getImageData(0, 0, canvas.width, canvas.height) };
+}
+
+function cropCanvasRect(canvas, rect) {
+  const x0 = Math.max(0, Math.min(rect.x0, canvas.width - 1));
+  const y0 = Math.max(0, Math.min(rect.y0, canvas.height - 1));
+  const x1 = Math.max(x0, Math.min(rect.x1, canvas.width - 1));
+  const y1 = Math.max(y0, Math.min(rect.y1, canvas.height - 1));
+  const w = x1 - x0 + 1;
+  const h = y1 - y0 + 1;
+  const out = document.createElement("canvas");
+  out.width = w;
+  out.height = h;
+  out.getContext("2d").drawImage(canvas, x0, y0, w, h, 0, 0, w, h);
+  return canvasToPngBlob(out);
+}
+
+/**
+ * OCR caption/title bands when a picture is separated from them.
+ * Otherwise OCR the whole page. An empty band reading falls back to the whole page
+ * so a real sentence is not dropped.
+ * @param {Blob} blob
+ * @returns {Promise<{ text: string, confidence: number|null, ocrRegion: "caption"|"full" }>}
+ */
+async function ocrPageBlob(blob) {
+  let raster = null;
+  try {
+    raster = await rasterizeBlob(blob);
+  } catch (err) {
+    console.warn("Could not scan the page for a caption band.", err);
+  }
+  if (!raster) {
+    const full = await runOcrOnBlob(blob);
+    return { ...full, ocrRegion: "full" };
+  }
+
+  const { canvas, image } = raster;
+  const rowInk = projectDarkInk(image.data, image.width, image.height);
+  const yBands = findCaptionBands(rowInk);
+  const crops = [];
+  if (yBands) {
+    for (const band of yBands) {
+      const colInk = projectColumnInk(image.data, image.width, image.height, band.y0, band.y1);
+      const span = inkColumnSpan(colInk);
+      if (!span) continue;
+      crops.push({ x0: span.x0, x1: span.x1, y0: band.y0, y1: band.y1 });
+    }
+  }
+
+  if (!crops.length) {
+    const full = await runOcrOnBlob(blob);
+    return { ...full, ocrRegion: "full" };
+  }
+
+  const parts = [];
+  let confSum = 0;
+  let confN = 0;
+  for (const rect of crops) {
+    const piece = await cropCanvasRect(canvas, rect);
+    const result = await runOcrOnBlob(piece);
+    const text = (result.text || "").trim();
+    if (text) parts.push(text);
+    if (typeof result.confidence === "number") {
+      confSum += result.confidence;
+      confN += 1;
+    }
+  }
+  const text = parts.join("\n");
+  if (countReadableLetters(text) < 3) {
+    const full = await runOcrOnBlob(blob);
+    return { ...full, ocrRegion: "full" };
+  }
+  return {
+    text,
+    confidence: confN ? confSum / confN : null,
+    ocrRegion: "caption"
+  };
 }
 
 async function runOcrOnBlob(blob) {
@@ -471,7 +573,10 @@ async function renderPdfToPages(file, limit) {
 
   for (let i = 1; i <= pageCount; i += 1) {
     const page = await pdf.getPage(i);
-    const canvas = await renderPdfPageToCanvas(page);
+    const [canvas, pdfText] = await Promise.all([
+      renderPdfPageToCanvas(page),
+      getPdfPageText(page)
+    ]);
     const blob = await canvasToPngBlob(canvas);
     const objectUrl = URL.createObjectURL(blob);
     out.push({
@@ -482,6 +587,7 @@ async function renderPdfToPages(file, limit) {
       ocrText: "",
       ocrConfidence: null,
       ocrStatus: "idle",
+      pdfText: pdfText || "",
       crops: []
     });
   }
@@ -605,9 +711,12 @@ function renderPageStrip() {
   }
 
   pages.forEach((page, index) => {
+    const card = document.createElement("div");
+    card.className = "digitize-page-thumb" + (page.id === selectedPageId ? " is-selected" : "");
+
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "digitize-page-thumb" + (page.id === selectedPageId ? " is-selected" : "");
+    btn.className = "digitize-page-thumb-select";
     btn.setAttribute("aria-pressed", page.id === selectedPageId ? "true" : "false");
 
     const img = document.createElement("img");
@@ -628,7 +737,18 @@ function renderPageStrip() {
       selectedPageId = page.id;
       renderAll();
     });
-    strip.appendChild(btn);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "danger digitize-page-remove";
+    removeBtn.textContent = t("javascriptStrings.digitize.removePage");
+    removeBtn.setAttribute("aria-label", t("javascriptStrings.digitize.removePageAria", { n: index + 1 }));
+    removeBtn.disabled = ocrRunActive;
+    removeBtn.addEventListener("click", () => removeDigitizedPage(page.id));
+
+    card.appendChild(btn);
+    card.appendChild(removeBtn);
+    strip.appendChild(card);
   });
 }
 
@@ -849,6 +969,16 @@ function renderWorkspace() {
       conf.textContent = page.ocrError || t("javascriptStrings.digitize.ocrFailed");
     } else if (page.textSource === "epub") {
       conf.textContent = t("javascriptStrings.digitize.textFromEpub");
+    } else if (page.textSource === "pdf") {
+      conf.textContent = t("javascriptStrings.digitize.usingPdfText");
+    } else if (page.ocrStatus === "done" && page.ocrRegion === "caption") {
+      conf.textContent = page.ocrConfidence != null
+        ? t("javascriptStrings.digitize.ocrFromCaptionConfidence", { pct: Math.round(page.ocrConfidence * 100) })
+        : t("javascriptStrings.digitize.ocrFromCaption");
+    } else if (page.ocrStatus === "done" && page.ocrRegion === "full") {
+      conf.textContent = page.ocrConfidence != null
+        ? t("javascriptStrings.digitize.ocrFromFullPageConfidence", { pct: Math.round(page.ocrConfidence * 100) })
+        : t("javascriptStrings.digitize.ocrFromFullPage");
     } else if (page.ocrConfidence != null) {
       conf.textContent = t("javascriptStrings.digitize.ocrConfidence", {
         pct: Math.round(page.ocrConfidence * 100)
@@ -860,6 +990,12 @@ function renderWorkspace() {
     }
   }
 
+  const pdfBlock = el("digitizePdfTextBlock");
+  const pdfBody = el("digitizePdfText");
+  const pdfText = (page.pdfText || "").trim();
+  if (pdfBlock) pdfBlock.hidden = !pdfText;
+  if (pdfBody) pdfBody.textContent = pdfText;
+
   cropDrag = page.pendingCrop
     ? { x0: page.pendingCrop.x0, y0: page.pendingCrop.y0, x1: page.pendingCrop.x1, y1: page.pendingCrop.y1 }
     : null;
@@ -867,10 +1003,32 @@ function renderWorkspace() {
   requestAnimationFrame(() => syncCropOverlaySize());
 }
 
+function renderLoadedFileNames() {
+  const slots = [
+    ["pdf", "digitizePdfFileName"],
+    ["images", "digitizeImagesFileName"],
+    ["nook", "digitizeNookFileName"]
+  ];
+  for (const [kind, id] of slots) {
+    const node = el(id);
+    if (!node) continue;
+    const names = loadedFileNames[kind];
+    if (!names.length) {
+      node.hidden = true;
+      node.textContent = "";
+      continue;
+    }
+    node.hidden = false;
+    node.textContent = t("javascriptStrings.digitize.fileLoaded", { name: names.join(", ") });
+  }
+}
+
 function renderAll() {
   renderPageStrip();
   renderWorkspace();
+  renderLoadedFileNames();
   const hasPages = Boolean(pages.length);
+  const page = getSelectedPage();
   const buildBtn = el("digitizeBuildBookBtn");
   const runOcrBtn = el("digitizeRunOcrBtn");
   const clearBtn = el("digitizeClearBtn");
@@ -878,18 +1036,29 @@ function renderAll() {
   const copyAiBtn = el("digitizeCopyAiReviewBtn");
   const applyAiBtn = el("digitizeApplyAiReviewBtn");
   const isolateAllBtn = el("digitizeIsolateAllPagesBtn");
+  const removePageBtn = el("digitizeRemovePageBtn");
+  const usePdfBtn = el("digitizeUsePdfTextBtn");
   if (buildBtn) buildBtn.disabled = !hasPages;
-  if (runOcrBtn) runOcrBtn.disabled = !hasPages;
-  if (isolateAllBtn) isolateAllBtn.disabled = !hasPages;
-  if (clearBtn) clearBtn.disabled = !hasPages;
-  if (copyPageBtn) copyPageBtn.disabled = !getSelectedPage();
+  if (runOcrBtn) runOcrBtn.disabled = !hasPages || ocrRunActive;
+  if (isolateAllBtn) isolateAllBtn.disabled = !hasPages || ocrRunActive;
+  if (clearBtn) clearBtn.disabled = !hasPages || ocrRunActive;
+  if (copyPageBtn) copyPageBtn.disabled = !page;
   if (copyAiBtn) copyAiBtn.disabled = !hasPages;
   if (applyAiBtn) applyAiBtn.disabled = !hasPages;
+  if (removePageBtn) removePageBtn.disabled = !page || ocrRunActive;
+  if (usePdfBtn) usePdfBtn.disabled = !page || !(page.pdfText || "").trim();
 }
 
-async function handleUpload(fileList) {
+function rememberLoadedFiles(kind, fileList) {
+  const names = Array.from(fileList || []).map((file) => file.name).filter(Boolean);
+  if (!names.length || !loadedFileNames[kind]) return;
+  loadedFileNames[kind].push(...names);
+}
+
+async function handleUpload(fileList, kind) {
   if (!fileList || !fileList.length) return;
   setDigitizeStatus(t("javascriptStrings.digitize.loadingPages"));
+  const beforeCount = pages.length;
   try {
     const room = Math.max(0, MAX_PAGES - pages.length);
     const { pages: newPages, sourceTotal } = await filesToPages(fileList, room);
@@ -905,6 +1074,7 @@ async function handleUpload(fileList) {
       setDigitizeStatus(t("javascriptStrings.digitize.pagesLoaded", { n: pages.length }));
     }
     if (!selectedPageId && pages.length) selectedPageId = pages[0].id;
+    if (kind && pages.length > beforeCount) rememberLoadedFiles(kind, fileList);
     renderAll();
   } catch (err) {
     console.error(err);
@@ -916,7 +1086,8 @@ async function handleUpload(fileList) {
 }
 
 async function runOcrOnAllPages() {
-  if (!pages.length) return;
+  if (!pages.length || ocrRunActive) return;
+  ocrRunActive = true;
   const runBtn = el("digitizeRunOcrBtn");
   if (runBtn) runBtn.disabled = true;
 
@@ -929,11 +1100,12 @@ async function runOcrOnAllPages() {
       renderAll();
       setDigitizeStatus(t("javascriptStrings.digitize.ocrProgress", { current: i + 1, total: pages.length }));
       try {
-        const { text, confidence } = await runOcrOnBlob(page.blob);
+        const { text, confidence, ocrRegion } = await ocrPageBlob(page.blob);
         page.ocrText = text;
         page.ocrConfidence = confidence;
         page.ocrStatus = "done";
         page.textSource = "ocr";
+        page.ocrRegion = ocrRegion;
       } catch (err) {
         console.error(err);
         page.ocrStatus = "error";
@@ -958,6 +1130,7 @@ async function runOcrOnAllPages() {
       true
     );
   } finally {
+    ocrRunActive = false;
     if (runBtn) runBtn.disabled = !pages.length;
   }
 }
@@ -978,15 +1151,23 @@ async function isolateCurrentCrop() {
   if (isolateBtn) isolateBtn.disabled = true;
   setDigitizeStatus(t("javascriptStrings.digitize.isolatingCrop"));
 
+  let cropBlob = null;
   try {
-    const cropBlob = await cropSelectionToBlob();
+    cropBlob = await cropSelectionToBlob();
     if (!cropBlob) throw new Error(t("javascriptStrings.digitize.drawCropFirst"));
     if (!deps?.isolateBlob) throw new Error("Background remover is not ready.");
-    const isolated = await isolatePageBlob(cropBlob);
+    let isolated = cropBlob;
+    let keptOriginal = false;
+    try {
+      isolated = await isolatePageBlob(cropBlob);
+    } catch (err) {
+      if (err?.name !== "EmptyCutoutError") throw err;
+      keptOriginal = true;
+    }
     const file = new File(
       [isolated],
       `${page.name.replace(/\.[^/.]+$/, "")}-crop${page.crops.length + 1}.png`,
-      { type: "image/png" }
+      { type: keptOriginal ? cropBlob.type || "image/png" : "image/png" }
     );
     page.crops.push({
       id: newId("crop"),
@@ -998,7 +1179,12 @@ async function isolateCurrentCrop() {
     page.pendingCrop = null;
     drawCropOverlay();
     renderCropsList();
-    setDigitizeStatus(t("javascriptStrings.digitize.cropIsolated"));
+    setDigitizeStatus(
+      keptOriginal
+        ? t("javascriptStrings.digitize.cutoutEmptyKept")
+        : t("javascriptStrings.digitize.cropIsolated"),
+      keptOriginal
+    );
   } catch (err) {
     console.error(err);
     setDigitizeStatus(
@@ -1026,6 +1212,7 @@ async function isolateAllPageImages() {
 
   let okCount = 0;
   let failCount = 0;
+  let keptCount = 0;
   let finished = 0;
   setDigitizeStatus(t("javascriptStrings.digitize.isolatingAllPages", { current: 0, total: pages.length }));
 
@@ -1036,7 +1223,14 @@ async function isolateAllPageImages() {
           ? await cropNormalizedRegionToBlob(page, page.pendingCrop)
           : page.blob;
         if (!source) throw new Error(t("javascriptStrings.digitize.drawCropFirst"));
-        const isolated = await isolatePageBlob(source);
+        let isolated = source;
+        let keptOriginal = false;
+        try {
+          isolated = await isolatePageBlob(source);
+        } catch (err) {
+          if (err?.name !== "EmptyCutoutError") throw err;
+          keptOriginal = true;
+        }
         const file = new File(
           [isolated],
           `${page.name.replace(/\.[^/.]+$/, "")}-isolated.png`,
@@ -1053,7 +1247,8 @@ async function isolateAllPageImages() {
         }];
         page.pendingCrop = null;
         if (page.id === selectedPageId) cropDrag = null;
-        okCount += 1;
+        if (keptOriginal) keptCount += 1;
+        else okCount += 1;
       } catch (err) {
         console.error(err);
         failCount += 1;
@@ -1072,6 +1267,11 @@ async function isolateAllPageImages() {
         t("javascriptStrings.digitize.allPagesIsolatedWithErrors", { ok: okCount, n: failCount }),
         true
       );
+    } else if (keptCount) {
+      setDigitizeStatus(
+        t("javascriptStrings.digitize.allPagesIsolatedSomeUnchanged", { ok: okCount, n: keptCount }),
+        true
+      );
     } else {
       setDigitizeStatus(t("javascriptStrings.digitize.allPagesIsolated", { n: okCount }));
     }
@@ -1079,6 +1279,42 @@ async function isolateAllPageImages() {
     if (isolateBtn) isolateBtn.disabled = false;
     renderAll();
   }
+}
+
+function removeDigitizedPage(pageId) {
+  if (ocrRunActive) return;
+  const index = pages.findIndex((page) => page.id === pageId);
+  if (index < 0) return;
+  if (!window.confirm(t("javascriptStrings.digitize.confirmRemovePage"))) return;
+  const [removed] = pages.splice(index, 1);
+  revokePageUrls(removed);
+  if (selectedPageId === pageId) {
+    const next = pages[index] || pages[index - 1] || null;
+    selectedPageId = next ? next.id : null;
+    cropDrag = null;
+    cropDragging = false;
+  }
+  renderAll();
+  setDigitizeStatus(t("javascriptStrings.digitize.pageRemoved", {
+    n: index + 1,
+    remaining: pages.length
+  }));
+}
+
+function usePdfTextForSelectedPage() {
+  const page = getSelectedPage();
+  const pdfText = (page?.pdfText || "").trim();
+  if (!page || !pdfText) return;
+  page.ocrText = pdfText;
+  page.textSource = "pdf";
+  page.ocrRegion = null;
+  page.ocrStatus = "done";
+  page.ocrConfidence = null;
+  page.ocrError = undefined;
+  const textArea = el("digitizeOcrText");
+  if (textArea) textArea.value = page.ocrText;
+  renderAll();
+  setDigitizeStatus(t("javascriptStrings.digitize.usingPdfText"));
 }
 
 function persistCurrentOcrText() {
@@ -1585,6 +1821,8 @@ export function initDigitizeBook(options) {
   const copyPageBtn = el("digitizeCopyPageTextBtn");
   const copyAiBtn = el("digitizeCopyAiReviewBtn");
   const applyAiBtn = el("digitizeApplyAiReviewBtn");
+  const removePageBtn = el("digitizeRemovePageBtn");
+  const usePdfBtn = el("digitizeUsePdfTextBtn");
 
   document.querySelectorAll('input[name="digitizeBookType"]').forEach((radio) => {
     radio.addEventListener("change", () => applyDigitizeMode());
@@ -1594,19 +1832,23 @@ export function initDigitizeBook(options) {
     nookPdfInput.addEventListener("change", async () => {
       const file = nookPdfInput.files && nookPdfInput.files[0];
       if (!file) return;
+      loadedFileNames.nook = [file.name];
+      renderLoadedFileNames();
       await importCviBookNookPdf(file);
     });
   }
 
   if (pdfInput) {
     pdfInput.addEventListener("change", async () => {
-      await handleUpload(pdfInput.files);
+      const files = pdfInput.files;
+      await handleUpload(files, "pdf");
       pdfInput.value = "";
     });
   }
   if (imagesInput) {
     imagesInput.addEventListener("change", async () => {
-      await handleUpload(imagesInput.files);
+      const files = imagesInput.files;
+      await handleUpload(files, "images");
       imagesInput.value = "";
     });
   }
@@ -1633,6 +1875,13 @@ export function initDigitizeBook(options) {
     });
   }
   if (buildBtn) buildBtn.addEventListener("click", () => buildBookFromPages());
+  if (removePageBtn) {
+    removePageBtn.addEventListener("click", () => {
+      const page = getSelectedPage();
+      if (page) removeDigitizedPage(page.id);
+    });
+  }
+  if (usePdfBtn) usePdfBtn.addEventListener("click", () => usePdfTextForSelectedPage());
   if (copyPageBtn) copyPageBtn.addEventListener("click", () => copySelectedPageText());
   if (copyAiBtn) copyAiBtn.addEventListener("click", () => copyAllPagesForAiReview());
   if (applyAiBtn) applyAiBtn.addEventListener("click", () => applyAiReviewToSpreads());

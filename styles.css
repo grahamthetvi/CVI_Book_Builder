@@ -1325,15 +1325,50 @@ body[data-app-view="path"][data-app-path="ai"] #storyInputPanel > h3 {
 .digitize-page-thumb {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: 0.35rem;
   width: 5.5rem;
   padding: 0.35rem;
   background: var(--bg-surface-raised);
   border: 1px solid var(--border-muted);
   border-radius: 8px;
-  cursor: pointer;
   color: var(--text-body);
+}
+
+.digitize-page-thumb-select {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.digitize-page-remove {
+  padding: 0.15rem 0.25rem;
+  font-size: 0.72rem;
+}
+
+.digitize-file-name {
+  font-size: 0.85rem;
+  color: var(--text-body);
+  word-break: break-word;
+}
+
+.digitize-pdf-text-body {
+  white-space: pre-wrap;
+  margin: 0.35rem 0;
+  padding: 0.5rem 0.65rem;
+  max-height: 9rem;
+  overflow: auto;
+  background: var(--bg-input);
+  border: 1px solid var(--border-input);
+  border-radius: 6px;
+  font: inherit;
 }
 
 .digitize-page-thumb.is-selected {
@@ -1585,8 +1620,14 @@ button.linkish:hover,
 }
 
 .path-title-slot,
+.path-activity-slot,
 .path-tool-slot {
   margin-top: 12px;
+}
+
+.path-activity-slot textarea {
+  width: 100%;
+  min-height: 3.2rem;
 }
 
 .path-book-details {
