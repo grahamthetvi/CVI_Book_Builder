@@ -1,6 +1,6 @@
 import { t, getLocale, applyDomTranslations } from "./i18n.js";
 import { initDigitizeBook, refreshDigitizeLocale, setDigitizeMode, setDigitizeTypeLocked } from "./digitize.js";
-import { outlineCutoutBlob, removeBackgroundFromBlob } from "./background-removal.js";
+import { EmptyCutoutError, outlineCutoutBlob, removeBackgroundFromBlob } from "./background-removal.js";
 
 const spreadsContainer = document.getElementById("spreadsContainer");
 const spreadTemplate = document.getElementById("spreadTemplate");
@@ -636,8 +636,13 @@ function refreshPathCopy() {
 function placeShellPanels() {
   const titleField = document.getElementById("bookTitleField");
   const bookDetails = document.getElementById("bookDetailsFields");
+  const activityField = document.getElementById("activityPromptField");
   const storyPanel = document.getElementById("storyInputPanel");
   const digitizePanel = document.getElementById("digitizeBookPanel");
+  placeNode(
+    activityField,
+    document.getElementById(appView === "path" ? "pathActivitySlot" : "activityPromptHome")
+  );
 
   if (appView === "path") {
     placeNode(titleField, document.getElementById("pathTitleSlot"));
@@ -1141,10 +1146,14 @@ async function processCurrentImage() {
     setImageToolStatus(t("javascriptStrings.imageTool.processingDone"));
   } catch (err) {
     console.error(err);
-    setImageToolStatus(
-      `${t("javascriptStrings.imageTool.processingFailed")}${err.message || t("javascriptStrings.errors.unknownFallback")}`,
-      true
-    );
+    if (err instanceof EmptyCutoutError || err?.name === "EmptyCutoutError") {
+      setImageToolStatus(t("javascriptStrings.imageTool.cutoutRejected"), true);
+    } else {
+      setImageToolStatus(
+        `${t("javascriptStrings.imageTool.processingFailed")}${err.message || t("javascriptStrings.errors.unknownFallback")}`,
+        true
+      );
+    }
   } finally {
     processImageButton.disabled = false;
   }
